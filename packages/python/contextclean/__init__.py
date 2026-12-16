@@ -18,6 +18,8 @@ Mode = Literal["light", "standard", "aggressive"]
 Format = Literal["text", "markdown", "json"]
 Fit = Literal["gpt-4.1", "claude-sonnet", "gemini-pro"]
 
+_DEFAULT_BIN_NAME = "ctxclean"
+
 
 class ContextCleanError(RuntimeError):
     """Raised when the ctxclean process exits unsuccessfully."""
@@ -71,26 +73,45 @@ def _run(
 ) -> str:
     command = list(args)
     command[0] = _resolve_ctxclean_bin(command[0])
-    completed = subprocess.run(
-        command,
-        input=stdin,
-        capture_output=True,
-        text=True,
-        cwd=None if cwd is None else str(cwd),
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            command,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            cwd=None if cwd is None else str(cwd),
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ContextCleanError(
+            command, 127, f"executable not found: {command[0]!r}"
+        ) from exc
     if completed.returncode != 0:
         raise ContextCleanError(command, completed.returncode, completed.stderr)
     return completed.stdout
 
 
 def _resolve_ctxclean_bin(ctxclean_bin: str) -> str:
+    """Resolve the ctxclean executable.
+
+    An explicit path is returned untouched. A bare name is looked up on PATH and
+    then in the cargo bin directory (the Windows ``.exe`` variant included).
+
+    When a bare name is neither on PATH nor in the cargo bin directory, the name
+    the caller asked for is returned as-is: the later ``subprocess.run`` then
+    fails loudly with an honest error instead of silently running some other
+    binary. Only the default ``"ctxclean"`` name is allowed to fall back to
+    ``~/.cargo/bin/ctxclean``, because that is the documented install location.
+    """
     path = Path(ctxclean_bin)
     if path.parent != Path(".") or path.is_absolute():
         return ctxclean_bin
     resolved = shutil.which(ctxclean_bin)
     if resolved:
         return resolved
+    if ctxclean_bin != _DEFAULT_BIN_NAME:
+        # An explicit but unknown name: do not substitute a different binary.
+        return ctxclean_bin
     cargo_candidate = Path.home() / ".cargo" / "bin" / (
         "ctxclean.exe" if os.name == "nt" else "ctxclean"
     )

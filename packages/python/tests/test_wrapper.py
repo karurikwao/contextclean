@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from contextclean import clean_text, output_text
+from contextclean import ContextCleanError, clean_text, output_text
 
 
 def _fake_ctxclean(tmp_path: Path) -> Path:
@@ -35,6 +35,21 @@ class WrapperTests(unittest.TestCase):
             )
 
         self.assertEqual(output_text(result), "wrapped json")
+
+    def test_unknown_binary_name_does_not_substitute_another_binary(self) -> None:
+        # A bare name that is not on PATH must not silently resolve to the
+        # ~/.cargo/bin fallback; the caller asked for a specific binary.
+        with self.assertRaises(ContextCleanError) as raised:
+            clean_text("x", ctxclean_bin="ctxclean-not-installed-xyz")
+        self.assertIn("ctxclean-not-installed-xyz", str(raised.exception))
+
+    def test_missing_binary_raises_context_clean_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            missing = str(Path(temp_dir) / "ctxclean-absent")
+            with self.assertRaises(ContextCleanError) as raised:
+                clean_text("x", ctxclean_bin=missing)
+        self.assertEqual(raised.exception.returncode, 127)
+        self.assertIn("executable not found", raised.exception.stderr)
 
 
 if __name__ == "__main__":
