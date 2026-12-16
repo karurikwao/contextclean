@@ -15,7 +15,9 @@ pub(crate) fn crush_logs(
     let without_noise = remove_install_noise(input, mode, removed_sections, noise_sources);
     let with_collapsed_stacks =
         collapse_duplicate_stack_frames(&without_noise, removed_sections, noise_sources);
-    collapse_repeated_lines(&with_collapsed_stacks, removed_sections, noise_sources)
+    let with_repeated_lines =
+        collapse_repeated_lines(&with_collapsed_stacks, removed_sections, noise_sources);
+    collapse_repeated_chatter(&with_repeated_lines, removed_sections, noise_sources)
 }
 
 fn remove_install_noise(
@@ -327,6 +329,145 @@ fn normalize_noise_candidate(line: &str) -> String {
     without_level.trim().to_string()
 }
 
+fn digit_run_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| Regex::new(r"[0-9]+(?:\.[0-9]+)*").expect("valid regex"))
+}
+
+/// collapse_repeated_lines only fires on byte-identical consecutive lines, so a
+/// run of e.g. 40 `Downloading pkg_1.whl`, `pkg_2.whl`, ... lines survives untouched.
+/// This pass folds rows whose only difference is numeric (the shape of install and
+/// progress chatter) into one summary. Line-equal runs are left alone: they are
+/// already handled by collapse_repeated_lines and keep its summary text. Lines that
+/// carry signal are never collapsed into a group.
+fn collapse_repeated_chatter(
+    input: &str,
+    removed_sections: &mut Vec<RemovedSection>,
+    noise_sources: &mut Vec<NoiseSource>,
+) -> String {
+    let mut output: Vec<String> = Vec::new();
+    let mut group: Vec<&str> = Vec::new();
+    let mut group_key: Option<String> = None;
+    let mut group_tokens = 0usize;
+    let mut group_count = 0usize;
+    let mut total_removed_tokens = 0usize;
+
+    fn flush(
+        output: &mut Vec<String>,
+        group: &mut Vec<&str>,
+        group_key: &mut Option<String>,
+        group_tokens: &mut usize,
+        group_count: &mut usize,
+        total_removed_tokens: &mut usize,
+    ) {
+        if group.len() > 1 {
+            let first = group[0];
+            let last = group[group.len() - 1];
+            if group.iter().all(|line| *line == first) {
+                // Byte-identical run: collapse_repeated_lines owns this shape, so
+                // pass it through untouched to keep its established summary text.
+                *group_tokens = 0;
+                group_key.take();
+                let kept: Vec<String> = group.iter().map(|l| l.to_string()).collect();
+                output.extend(kept);
+            } else {
+                if timestamp_for_line(first).is_some() {
+                    output.push(format_repeated_summary(group.len(), first, last));
+                } else {
+                    let sample = digit_run_regex().replace_all(group.last().unwrap().trim(), "#");
+                    output.push(format!("[Repeated {} times] {}", group.len(), sample));
+                }
+                *group_count += 1;
+                *total_removed_tokens += *group_tokens;
+            }
+        } else if let Some(line) = group.first() {
+            output.push(line.to_string());
+        }
+        group.clear();
+        *group_key = None;
+        *group_tokens = 0;
+    }
+
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(
+                &mut output,
+                &mut group,
+                &mut group_key,
+                &mut group_tokens,
+                &mut group_count,
+                &mut total_removed_tokens,
+            );
+            output.push(line.to_string());
+            continue;
+        }
+        let key = if is_signal_line(line) || is_stack_frame(line) {
+            // Signal lines and stack frames must never enter a group: a frame's
+            // line/column numbers are part of its identity, so folding two of them
+            // would hide a distinct location.
+            None
+        } else {
+            let normalized = normalize_noise_candidate(line);
+            if normalized.is_empty() {
+                None
+            } else {
+                Some(digit_run_regex().replace_all(&normalized, "#").to_string())
+            }
+        };
+        match (&group_key, &key) {
+            (Some(previous), Some(next)) if previous == next => {
+                group_tokens += estimate_tokens(line);
+                group.push(line);
+            }
+            _ => {
+                flush(
+                    &mut output,
+                    &mut group,
+                    &mut group_key,
+                    &mut group_tokens,
+                    &mut group_count,
+                    &mut total_removed_tokens,
+                );
+                match key {
+                    Some(k) => {
+                        group_key = Some(k);
+                        group_tokens = estimate_tokens(line);
+                        group.push(line);
+                    }
+                    None => {
+                        output.push(line.to_string());
+                    }
+                }
+            }
+        }
+    }
+    flush(
+        &mut output,
+        &mut group,
+        &mut group_key,
+        &mut group_tokens,
+        &mut group_count,
+        &mut total_removed_tokens,
+    );
+
+    if group_count > 0 {
+        removed_sections.push(RemovedSection {
+            kind: RemovedSectionKind::DuplicateLine,
+            label: "pattern-repeated chatter lines".to_string(),
+            tokens_removed: total_removed_tokens,
+            count: group_count,
+        });
+        noise_sources.push(NoiseSource {
+            kind: NoiseSourceKind::Repetition,
+            label: "pattern-repeated chatter lines".to_string(),
+            tokens_removed: total_removed_tokens,
+        });
+    }
+
+    output.join("\n")
+}
+
 fn is_signal_line(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
     lower.contains("error")
@@ -467,8 +608,15 @@ fn github_actions_group_regex() -> &'static Regex {
 fn pytest_collect_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^(collecting \.\.\.|collected \d+ items|=+ test session starts =+|=+ short test summary info =+$)")
-            .expect("valid regex")
+        // Covers the shapes pip prints on install (`Collecting pytest`, `Downloading
+        // pkg-1.0.whl (123 kB)`, `Requirement already satisfied`), case-insensitively.
+        // `collected N items` and `collecting ...` are pytest collection phases and
+        // are treated as noise too; the snippet after collection is what carries the
+        // failure.
+        Regex::new(
+            r"(?i)^(collecting [^:]+|.*downloading\s+[a-z0-9_.+-]+(?:\s+\([\d.]+ [kKmMgG]B\))?|requirement already satisfied:|collected \d+ items|collecting \.\.\.|=+ test session starts =+|=+ short test summary info =+$)",
+        )
+        .expect("valid regex")
     })
 }
 
@@ -619,6 +767,72 @@ mod tests {
         assert!(output.contains("cache hit for: user permissions"));
         assert!(output.contains("cache restored user profile"));
         assert!(output.contains("restore cache consistency marker"));
+    }
+
+    #[test]
+    fn removes_pip_download_chatter_but_keeps_failures() {
+        let mut removed = Vec::new();
+        let mut noise = Vec::new();
+        let input = "\
+Collecting pytest
+Collecting pluggy
+  Downloading pkg_1-1.0.0-py3-none-any.whl (1000 kB)
+  Downloading pkg_2-1.0.0-py3-none-any.whl (1001 kB)
+  Downloading pkg_3-1.0.0-py3-none-any.whl (1002 kB)
+Requirement already satisfied: attrs in /usr/lib (1.2.3)
+FAILED tests/test_user.py::test_load - TypeError: NoneType
+1 failed, 1 passed in 1.2s";
+
+        let output = crush_logs(input, CleanMode::Aggressive, &mut removed, &mut noise);
+
+        assert!(!output.contains("Downloading pkg_"));
+        assert!(!output.contains("Collecting pytest"));
+        assert!(!output.contains("Requirement already satisfied"));
+        assert!(output.contains("FAILED tests/test_user.py::test_load"));
+        assert!(output.contains("1 failed, 1 passed"));
+        assert!(removed
+            .iter()
+            .any(|section| section.label == "install/build noise"));
+    }
+
+    /// Even when no regex claims a chatter line, a run whose only difference is
+    /// numeric is folded into one summary instead of being emitted in full.
+    #[test]
+    fn folds_numeric_pattern_runs_from_unmatched_chatter() {
+        let mut removed = Vec::new();
+        let mut noise = Vec::new();
+        let input = "\
+download 1 of 3
+download 2 of 3
+download 3 of 3
+FAILED tests/test_api.py::test_user
+Error: boom";
+
+        let output = crush_logs(input, CleanMode::Aggressive, &mut removed, &mut noise);
+
+        assert!(!output.contains("download 2 of 3"));
+        assert!(!output.contains("download 3 of 3"));
+        assert!(output.contains("[Repeated 3 times]"));
+        assert!(output.contains("FAILED tests/test_api.py::test_user"));
+        assert!(output.contains("Error: boom"));
+    }
+
+    /// Closing guarantee: signal lines never enter a collapsed group, even inside
+    /// a numeric run, so unique failures cannot disappear into a summary.
+    #[test]
+    fn numeric_runs_stop_at_signal_lines() {
+        let mut removed = Vec::new();
+        let mut noise = Vec::new();
+        let input = "\
+download 1 of 3
+download 2 of 3
+Error: download 2 failed
+download 4 of 3";
+
+        let output = crush_logs(input, CleanMode::Aggressive, &mut removed, &mut noise);
+
+        assert!(output.contains("Error: download 2 failed"));
+        assert!(output.contains("download 4 of 3"));
     }
 
     #[test]
